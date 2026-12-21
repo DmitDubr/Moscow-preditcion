@@ -300,24 +300,39 @@ def fit_weights_rmse(preds_matrix, y_true):
 # Построение базовых моделей (без gb и rf)
 # ============================================================
 DEFAULT_PARAMS = {
-    'xgb': {
-        'n_estimators': 1000, 'learning_rate': 0.09, 'max_depth': 6,
-        'min_child_weight': 3, 'subsample': 0.8, 'colsample_bytree': 0.8,
-        'reg_lambda': 1.0, 'reg_alpha': 0.0,
-    },
-    'lgbm': {
-        'n_estimators': 1000, 'learning_rate': 0.09, 'num_leaves': 31,
-        'max_depth': -1, 'min_child_samples': 20, 'subsample': 0.8,
-        'colsample_bytree': 0.8, 'reg_lambda': 3.0,
-    },
-    'cat': {
-        'iterations': 1200, 'learning_rate': 0.09, 'depth': 5,
-        'l2_leaf_reg': 6.0,
-    },
-    'hgb': {
-        'max_iter': 1000, 'learning_rate': 0.09, 'max_leaf_nodes': 63,
-        'min_samples_leaf': 15, 'l2_regularization': 1.0,
-    },
+    "xgb": {
+    "n_estimators": 900,
+    "learning_rate": 0.0611797617339553,
+    "max_depth": 7,
+    "min_child_weight": 7,
+    "subsample": 0.6479101235714347,
+    "colsample_bytree": 0.6490532989345373,
+    "reg_lambda": 8.191407057943733,
+    "reg_alpha": 0.0
+  },
+  "lgbm": {
+    "n_estimators": 1500,
+    "learning_rate": 0.018880383019007515,
+    "num_leaves": 159,
+    "max_depth": -1,
+    "min_child_samples": 8,
+    "subsample": 0.7063190238560286,
+    "colsample_bytree": 0.5212635189831824,
+    "reg_lambda": 2.164818008489414
+  },
+  "cat": {
+    "iterations": 1700,
+    "learning_rate": 0.025480914257043043,
+    "depth": 7,
+    "l2_leaf_reg": 2.678247512047476
+  },
+  "hgb": {
+    "max_iter": 1000,
+    "learning_rate": 0.09,
+    "max_leaf_nodes": 63,
+    "min_samples_leaf": 15,
+    "l2_regularization": 1.0
+  }
 }
 
 
@@ -802,6 +817,6 @@ def main(use_optuna: bool = False, optuna_trials: int = 30):
 
 if __name__ == '__main__':
     ensemble, preprocessor, splitter, err_val = main(
-        use_optuna=True,
+        use_optuna=False,
         optuna_trials=30,
     )
