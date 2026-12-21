@@ -45,10 +45,6 @@ except Exception:
 # DatasetSplitter — стратификация по бинну таргета
 # ============================================================
 class DatasetSplitter:
-    """Временное разделение датасета на train и validation.
-    Стратификация — по бинну таргета (квантили), а не по сырому признаку.
-    """
-
     def __init__(self, df: pd.DataFrame, target: str = 'price',
                  val_size: float = 0.3, random_state: int = 42,
                  stratify_col: str = None, n_strat_bins: int = 10):
@@ -103,8 +99,6 @@ class DatasetSplitter:
 # FeatureBuilder — новые признаки
 # ============================================================
 class FeatureBuilder:
-    """Добавляет производные признаки. Работает и на train, и на val."""
-
     def __init__(self, current_year: int = 2025):
         self.current_year = current_year
         self.created_cols = []
@@ -140,13 +134,6 @@ class FeatureBuilder:
 # PreprocessorV2 — NaN-флаги, one-hot low-card, OOF TE high-card
 # ============================================================
 class PreprocessorV2:
-    """
-    - числовые: NaN оставляем (деревья умеют), добавляем is_null_* флаги;
-    - категориальные low-card (<= threshold): one-hot;
-    - категориальные high-card (> threshold): OOF target encoding (KFold);
-    - фиксированный feature_order.
-    """
-
     def __init__(self, categorical_cols=None, drop_cols=None,
                  high_card_threshold: int = 20, te_smoothing: float = 10.0,
                  n_te_folds: int = 5, random_state: int = 42):
@@ -182,7 +169,6 @@ class PreprocessorV2:
         self.categorical_cols = list(dict.fromkeys(self.categorical_cols + auto_cat))
         self.numeric_cols = [c for c in X.columns if c not in self.categorical_cols]
 
-        # --- числовые ---
         for col in self.numeric_cols:
             X[col] = pd.to_numeric(X[col], errors='coerce')
             if X[col].isna().any():
@@ -192,7 +178,6 @@ class PreprocessorV2:
             med = X[col].median()
             self.fill_values[col] = 0.0 if pd.isna(med) else float(med)
 
-        # --- категориальные: делим на low/high card ---
         for col in self.categorical_cols:
             if col not in X.columns:
                 continue
@@ -202,7 +187,6 @@ class PreprocessorV2:
             else:
                 self.high_card_cols.append(col)
 
-        # --- one-hot для low-card ---
         if self.low_card_cols:
             dummies = pd.get_dummies(
                 X[self.low_card_cols], prefix=self.low_card_cols,
@@ -210,7 +194,6 @@ class PreprocessorV2:
             )
             X = pd.concat([X.drop(columns=self.low_card_cols), dummies], axis=1)
 
-        # --- target encoding для high-card (OOF на train) ---
         for col in self.high_card_cols:
             s = X[col].reset_index(drop=True)
             y = y_train.reset_index(drop=True)
@@ -301,38 +284,38 @@ def fit_weights_rmse(preds_matrix, y_true):
 # ============================================================
 DEFAULT_PARAMS = {
     "xgb": {
-    "n_estimators": 900,
-    "learning_rate": 0.0611797617339553,
-    "max_depth": 7,
-    "min_child_weight": 7,
-    "subsample": 0.6479101235714347,
-    "colsample_bytree": 0.6490532989345373,
-    "reg_lambda": 8.191407057943733,
-    "reg_alpha": 0.0
-  },
-  "lgbm": {
-    "n_estimators": 1500,
-    "learning_rate": 0.018880383019007515,
-    "num_leaves": 159,
-    "max_depth": -1,
-    "min_child_samples": 8,
-    "subsample": 0.7063190238560286,
-    "colsample_bytree": 0.5212635189831824,
-    "reg_lambda": 2.164818008489414
-  },
-  "cat": {
-    "iterations": 1700,
-    "learning_rate": 0.025480914257043043,
-    "depth": 7,
-    "l2_leaf_reg": 2.678247512047476
-  },
-  "hgb": {
-    "max_iter": 1000,
-    "learning_rate": 0.09,
-    "max_leaf_nodes": 63,
-    "min_samples_leaf": 15,
-    "l2_regularization": 1.0
-  }
+        "n_estimators": 900,
+        "learning_rate": 0.0611797617339553,
+        "max_depth": 7,
+        "min_child_weight": 7,
+        "subsample": 0.6479101235714347,
+        "colsample_bytree": 0.6490532989345373,
+        "reg_lambda": 8.191407057943733,
+        "reg_alpha": 0.0
+    },
+    "lgbm": {
+        "n_estimators": 1500,
+        "learning_rate": 0.018880383019007515,
+        "num_leaves": 159,
+        "max_depth": -1,
+        "min_child_samples": 8,
+        "subsample": 0.7063190238560286,
+        "colsample_bytree": 0.5212635189831824,
+        "reg_lambda": 2.164818008489414
+    },
+    "cat": {
+        "iterations": 1700,
+        "learning_rate": 0.025480914257043043,
+        "depth": 7,
+        "l2_leaf_reg": 2.678247512047476
+    },
+    "hgb": {
+        "max_iter": 1000,
+        "learning_rate": 0.09,
+        "max_leaf_nodes": 63,
+        "min_samples_leaf": 15,
+        "l2_regularization": 1.0
+    }
 }
 
 
@@ -386,12 +369,6 @@ def build_models(params, random_state=42):
 # StackedEnsemble — OOF-stacking с Ridge-метой
 # ============================================================
 class StackedEnsemble:
-    """
-    Обучает базовые модели на K фолдах, собирает OOF-предсказания,
-    обучает мета-модель Ridge (positive=True) на OOF.
-    Затем переобучает базовые модели на полном train.
-    """
-
     def __init__(self, params=DEFAULT_PARAMS, n_folds: int = 5,
                  log_target: bool = True, random_state: int = 42,
                  meta_alpha: float = 1.0):
@@ -613,10 +590,296 @@ class StackedEnsemble:
 
 
 # ============================================================
+# RoomsRouterEnsemble — маршрутизация по количеству комнат
+# ============================================================
+class RoomsRouterEnsemble:
+    """
+    Обучает отдельный StackedEnsemble для каждой группы комнат.
+    В predict/evaluate/error_report/plot_errors каждая строка
+    направляется в модель, соответствующую значению признака 'rooms'.
+    """
+
+    def __init__(self, params=DEFAULT_PARAMS, rooms_values=(1, 2),
+                 n_folds: int = 5, log_target: bool = True,
+                 random_state: int = 42, meta_alpha: float = 1.0,
+                 rooms_col: str = 'rooms'):
+        self.params = params
+        self.rooms_values = tuple(rooms_values)
+        self.n_folds = n_folds
+        self.log_target = log_target
+        self.random_state = random_state
+        self.meta_alpha = meta_alpha
+        self.rooms_col = rooms_col
+
+        self.models = {}          # rooms_value -> StackedEnsemble
+        self.fallback_rooms = None  # на случай непредвиденного значения
+
+    def _fit_one(self, X, y, rooms_value):
+        print(f"\n{'='*80}")
+        print(f"ОБУЧЕНИЕ МОДЕЛИ ДЛЯ rooms == {rooms_value}  (n={len(X)})")
+        print(f"{'='*80}")
+        ens = StackedEnsemble(
+            params=self.params,
+            n_folds=self.n_folds,
+            log_target=self.log_target,
+            random_state=self.random_state,
+            meta_alpha=self.meta_alpha,
+        )
+        ens.fit(X, y)
+        ens.print_weights()
+        return ens
+
+    def fit(self, X, y):
+        X = X.reset_index(drop=True)
+        y = pd.Series(y).reset_index(drop=True)
+
+        if self.rooms_col not in X.columns:
+            raise ValueError(
+                f"Признак '{self.rooms_col}' отсутствует в X — "
+                "маршрутизация по комнатам невозможна."
+            )
+
+        rooms = X[self.rooms_col].values
+        self.models = {}
+
+        for rv in self.rooms_values:
+            mask = rooms == rv
+            n = int(mask.sum())
+            if n == 0:
+                print(f"[WARN] Нет строк с rooms == {rv}, модель не обучена.")
+                continue
+            self.models[rv] = self._fit_one(
+                X.loc[mask].reset_index(drop=True),
+                y.loc[mask].reset_index(drop=True),
+                rv,
+            )
+
+        if not self.models:
+            raise RuntimeError("Ни одна модель по комнатам не обучена.")
+
+        # fallback — модель с наибольшим объёмом данных
+        self.fallback_rooms = max(
+            self.models.keys(),
+            key=lambda rv: len(self.models[rv].feature_names or [])
+        ) if False else list(self.models.keys())[0]
+        return self
+
+    def _route(self, X):
+        """Возвращает массив предсказаний, маршрутизируя по rooms."""
+        X = X.reset_index(drop=True)
+        if self.rooms_col not in X.columns:
+            raise ValueError(
+                f"Признак '{self.rooms_col}' отсутствует в X — "
+                "маршрутизация по комнатам невозможна."
+            )
+        rooms = X[self.rooms_col].values
+        pred = np.full(len(X), np.nan, dtype=float)
+
+        for rv, ens in self.models.items():
+            mask = rooms == rv
+            if mask.any():
+                pred[mask] = ens.predict(X.loc[mask].reset_index(drop=True))
+
+        # Если встретились комнаты, для которых модели нет — используем fallback
+        unknown = np.isnan(pred)
+        if unknown.any():
+            print(f"[WARN] {unknown.sum()} строк с неизвестным rooms — "
+                  f"используется fallback (rooms={self.fallback_rooms}).")
+            pred[unknown] = self.models[self.fallback_rooms].predict(
+                X.loc[unknown].reset_index(drop=True)
+            )
+        return pred
+
+    def predict(self, X):
+        return self._route(X)
+
+    def evaluate(self, X, y, name='set'):
+        y_arr = np.asarray(y, dtype=float)
+        pred = self.predict(X)
+
+        mae = mean_absolute_error(y_arr, pred)
+        rmse = np.sqrt(mean_squared_error(y_arr, pred))
+        r2 = r2_score(y_arr, pred)
+        mape = np.mean(np.abs((y_arr - pred) / np.abs(y_arr))) * 100
+        print(f"\n[{name}] MAE={mae:,.0f} | RMSE={rmse:,.0f} | R2={r2:.4f} | MAPE={mape:.2f}%")
+
+        # Дополнительно — метрики по каждой группе комнат
+        rooms = X[self.rooms_col].values
+        for rv in self.rooms_values:
+            mask = rooms == rv
+            if not mask.any():
+                continue
+            p = pred[mask]
+            yy = y_arr[mask]
+            print(f"  rooms=={rv}: n={mask.sum()} | "
+                  f"MAE={mean_absolute_error(yy, p):,.0f} | "
+                  f"RMSE={np.sqrt(mean_squared_error(yy, p)):,.0f} | "
+                  f"R2={r2_score(yy, p):.4f} | "
+                  f"MAPE={np.mean(np.abs((yy - p) / np.abs(yy))) * 100:.2f}%")
+
+        return {'mae': mae, 'rmse': rmse, 'r2': r2, 'mape': mape}
+
+    def error_report(self, X, y, name='VALIDATION', by_col=None,
+                     segment_cols=None, top_n_bad=10):
+        pred = self.predict(X)
+        y_arr = np.asarray(y)
+        err = pred - y_arr
+        abs_err = np.abs(err)
+        rel_err = abs_err / np.abs(y_arr) * 100
+
+        print("\n" + "=" * 80)
+        print(f"ДЕТАЛЬНАЯ ОЦЕНКА ОШИБКИ — {name} (маршрутизация по rooms)")
+        print("=" * 80)
+
+        print("\n--- Распределение абсолютной ошибки (руб.) ---")
+        q = np.quantile(abs_err, [0.5, 0.75, 0.9, 0.95, 0.99])
+        print(f"Медиана:   {q[0]:,.0f}")
+        print(f"75%:       {q[1]:,.0f}")
+        print(f"90%:       {q[2]:,.0f}")
+        print(f"95%:       {q[3]:,.0f}")
+        print(f"99%:       {q[4]:,.0f}")
+        print(f"Максимум:  {abs_err.max():,.0f}")
+
+        print("\n--- Распределение относительной ошибки (%) ---")
+        qr = np.quantile(rel_err, [0.5, 0.75, 0.9, 0.95, 0.99])
+        print(f"Медиана:   {qr[0]:.2f}%")
+        print(f"75%:       {qr[1]:.2f}%")
+        print(f"90%:       {qr[2]:.2f}%")
+        print(f"95%:       {qr[3]:.2f}%")
+        print(f"99%:       {qr[4]:.2f}%")
+
+        print("\n--- Ошибки по сегментам цены ---")
+        seg = pd.DataFrame({'y_true': y_arr, 'y_pred': pred,
+                            'abs_err': abs_err, 'rel_err': rel_err})
+        try:
+            seg['price_bin'] = pd.cut(seg['y_true'],
+                                      bins=[0, 8e6, 13e6, np.inf],
+                                      labels=['<8 млн', '8–13 млн', '>13 млн'])
+            seg_table = seg.groupby('price_bin', observed=True).agg(
+                count=('abs_err', 'size'),
+                mae=('abs_err', 'mean'),
+                median_abs_err=('abs_err', 'median'),
+                mape=('rel_err', 'mean'),
+                p90_abs_err=('abs_err', lambda s: np.quantile(s, 0.9)),
+            ).round(0)
+            print(seg_table.to_string())
+        except Exception:
+            print("Не удалось построить сегменты по цене.")
+
+        # Разбивка по rooms
+        print("\n--- Ошибки по количеству комнат ---")
+        tmp = pd.DataFrame({
+            'rooms': X[self.rooms_col].values,
+            'abs_err': abs_err, 'rel_err': rel_err
+        })
+        t = tmp.groupby('rooms').agg(
+            count=('abs_err', 'size'),
+            mae=('abs_err', 'mean'),
+            mape=('rel_err', 'mean')
+        ).round(0)
+        print(t.to_string())
+
+        if segment_cols:
+            for col in segment_cols:
+                if col in X.columns:
+                    print(f"\n--- Ошибки по признаку '{col}' ---")
+                    tmp = pd.DataFrame({col: X[col].values, 'abs_err': abs_err,
+                                        'rel_err': rel_err})
+                    t = tmp.groupby(col).agg(
+                        count=('abs_err', 'size'),
+                        mae=('abs_err', 'mean'),
+                        mape=('rel_err', 'mean')
+                    ).sort_values('mae', ascending=False).head(10).round(0)
+                    print(t.to_string())
+
+        print(f"\n--- Топ-{top_n_bad} худших предсказаний (по абсолютной ошибке) ---")
+        bad = pd.DataFrame({
+            'y_true': y_arr, 'y_pred': pred.round(0),
+            'abs_err': abs_err.round(0), 'rel_err': rel_err.round(2),
+            'rooms': X[self.rooms_col].values
+        }).sort_values('abs_err', ascending=False).head(top_n_bad)
+        print(bad.to_string(index=False))
+
+        print("\n--- Смещение модели ---")
+        print(f"Средняя ошибка (pred - true): {err.mean():,.0f} руб.")
+        print(f"Медиана ошибки:               {np.median(err):,.0f} руб.")
+        print(f"Доля заниженных предсказаний: {(err < 0).mean()*100:.1f}%")
+        print(f"Доля завышенных предсказаний: {(err > 0).mean()*100:.1f}%")
+
+        return pd.DataFrame({
+            'y_true': y_arr, 'y_pred': pred,
+            'abs_err': abs_err, 'rel_err': rel_err,
+            'bias': err, 'rooms': X[self.rooms_col].values
+        })
+
+    def plot_errors(self, X, y, name='VALIDATION'):
+        pred = self.predict(X)
+        y_arr = np.asarray(y)
+        err = pred - y_arr
+        abs_err = np.abs(err)
+        rel_err = abs_err / np.abs(y_arr) * 100
+
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+        axes[0, 0].hist(rel_err, bins=50, color='steelblue', edgecolor='black')
+        axes[0, 0].axvline(np.median(rel_err), color='red', ls='--',
+                           label=f'медиана={np.median(rel_err):.1f}%')
+        axes[0, 0].axvline(10, color='orange', ls=':', label='10%')
+        axes[0, 0].set_xlabel('Относительная ошибка, %')
+        axes[0, 0].set_ylabel('Частота')
+        axes[0, 0].set_title(f'{name}: распределение относительной ошибки')
+        axes[0, 0].legend()
+
+        axes[0, 1].scatter(y_arr, abs_err, alpha=0.3, s=15)
+        axes[0, 1].set_xlabel('Реальная цена')
+        axes[0, 1].set_ylabel('Абсолютная ошибка')
+        axes[0, 1].set_title(f'{name}: ошибка vs цена')
+
+        axes[1, 0].scatter(pred, err, alpha=0.3, s=15)
+        axes[1, 0].axhline(0, color='red', ls='--')
+        axes[1, 0].set_xlabel('Предсказание')
+        axes[1, 0].set_ylabel('Ошибка (pred - true)')
+        axes[1, 0].set_title(f'{name}: смещение')
+
+        axes[1, 1].scatter(y_arr, pred, alpha=0.3, s=15)
+        lims = [min(y_arr.min(), pred.min()), max(y_arr.max(), pred.max())]
+        axes[1, 1].plot(lims, lims, 'r--', label='идеал')
+        axes[1, 1].set_xlabel('Реальная цена')
+        axes[1, 1].set_ylabel('Предсказание')
+        axes[1, 1].set_title(f'{name}: предсказание vs реальность')
+        axes[1, 1].legend()
+
+        plt.tight_layout()
+        plt.savefig(f'errors_{name.lower()}.png', dpi=120)
+        plt.show()
+
+    def feature_importance(self, top_n=20):
+        """Усреднённая важность по всем моделям (по группам комнат)."""
+        imps = []
+        for rv, ens in self.models.items():
+            df_fi = ens.feature_importance(top_n=1000)
+            if not df_fi.empty:
+                imps.append(df_fi.set_index('feature')['importance'])
+        if not imps:
+            return pd.DataFrame(columns=['feature', 'importance'])
+        agg = pd.concat(imps, axis=1).fillna(0).mean(axis=1)
+        return (agg.sort_values(ascending=False)
+                   .head(top_n)
+                   .reset_index()
+                   .rename(columns={0: 'importance'}))
+
+    def print_weights(self):
+        for rv, ens in self.models.items():
+            print(f"\n--- Веса для rooms == {rv} ---")
+            ens.print_weights()
+
+
+# ============================================================
 # Optuna-тюнинг (только xgb / lgbm / cat)
 # ============================================================
 def tune_with_optuna(X_tr, y_tr, X_va, y_va, n_trials=30,
-                     tune_models=('xgb', 'lgbm', 'cat')):
+                     tune_models=('xgb', 'lgbm', 'cat'),
+                     rooms_values=(1, 2)):
     if not HAS_OPTUNA:
         print("Optuna не установлена — пропускаем тюнинг.")
         return DEFAULT_PARAMS
@@ -652,16 +915,17 @@ def tune_with_optuna(X_tr, y_tr, X_va, y_va, n_trials=30,
                 'l2_leaf_reg': trial.suggest_float('cat_l2', 1, 10, log=True),
             })
 
-        stack = StackedEnsemble(params, n_folds=5, log_target=True,
-                                random_state=42)
-        stack.fit(X_tr, y_tr)
-        pred = stack.predict(X_va)
+        router = RoomsRouterEnsemble(
+            params=params, rooms_values=rooms_values,
+            n_folds=5, log_target=True, random_state=42
+        )
+        router.fit(X_tr, y_tr)
+        pred = router.predict(X_va)
         return np.sqrt(mean_squared_error(y_va, pred))
 
     study = optuna.create_study(direction='minimize')
     study.optimize(objective, n_trials=n_trials, show_progress_bar=True)
 
-    # --- вывод результатов ---
     print("\n" + "=" * 70)
     print("OPTUNA: ЛУЧШИЕ ГИПЕРПАРАМЕТРЫ")
     print("=" * 70)
@@ -674,7 +938,6 @@ def tune_with_optuna(X_tr, y_tr, X_va, y_va, n_trials=30,
         else:
             print(f"  {k:>20}: {v}")
 
-    # --- топ-10 trials ---
     print("\n--- Топ-10 trials ---")
     trials_df = study.trials_dataframe(
         attrs=('number', 'value', 'params', 'state')
@@ -726,7 +989,6 @@ def tune_with_optuna(X_tr, y_tr, X_va, y_va, n_trials=30,
     return best
 
 
-
 # ============================================================
 # main
 # ============================================================
@@ -738,6 +1000,13 @@ def main(use_optuna: bool = False, optuna_trials: int = 30):
     fb = FeatureBuilder()
     df = fb.transform(df)
     print(f"После feature engineering: {df.shape}")
+
+    # 0.1 Оставляем только 1- и 2-комнатные квартиры
+    rooms_values = (1, 2)
+    before = len(df)
+    df = df[df['rooms'].isin(rooms_values)].reset_index(drop=True)
+    print(f"Фильтр по rooms in {rooms_values}: {before} -> {len(df)} строк "
+          f"({len(df)/before*100:.1f}%)")
 
     # 1. Разделение со стратификацией по бинну цены
     splitter = DatasetSplitter(df, target='price', val_size=0.2,
@@ -754,7 +1023,7 @@ def main(use_optuna: bool = False, optuna_trials: int = 30):
     print(f"\nКлиппинг таргета train: [{lo:,.0f}; {hi:,.0f}] "
           f"(обрезано {(y_train != y_train_clipped).sum()} значений)")
 
-    # 3. Препроцессинг
+    # 3. Препроцессинг (общий для обеих групп комнат)
     drop_cols = ['id']
     categorical_cols = ['hm']
     preprocessor = PreprocessorV2(
@@ -774,49 +1043,52 @@ def main(use_optuna: bool = False, optuna_trials: int = 30):
 
     # 4. Гиперпараметры
     if use_optuna:
-        params = tune_with_optuna(X_train, y_train_clipped, X_val, y_val,
-                                  n_trials=optuna_trials)
+        params = tune_with_optuna(
+            X_train, y_train_clipped, X_val, y_val,
+            n_trials=optuna_trials, rooms_values=rooms_values
+        )
     else:
         params = DEFAULT_PARAMS
 
-    # 5. OOF-stacking
-    ensemble = StackedEnsemble(
+    # 5. Обучение маршрутизирующего ансамбля (1-комн. и 2-комн. отдельно)
+    router = RoomsRouterEnsemble(
         params=params,
+        rooms_values=rooms_values,
         n_folds=5,
         log_target=True,
         random_state=42,
         meta_alpha=1.0,
     )
-    ensemble.fit(X_train, y_train_clipped)
-    ensemble.print_weights()
+    router.fit(X_train, y_train_clipped)
+    router.print_weights()
 
-    # 6. Метрики
-    ensemble.evaluate(X_train, y_train_clipped, 'TRAIN')
-    ensemble.evaluate(X_val, y_val, 'VALIDATION')
+    # 6. Метрики (общие + по группам комнат)
+    router.evaluate(X_train, y_train_clipped, 'TRAIN')
+    router.evaluate(X_val, y_val, 'VALIDATION')
 
     # 7. Детальный отчёт
-    err_val = ensemble.error_report(
+    err_val = router.error_report(
         X_val, y_val, name='VALIDATION',
         segment_cols=['rooms', 'repair', 'hm']
     )
-    ensemble.error_report(
+    router.error_report(
         X_train, y_train_clipped, name='TRAIN',
         segment_cols=['rooms', 'repair', 'hm']
     )
 
     # 8. Графики
-    ensemble.plot_errors(X_train, y_train_clipped, 'TRAIN')
-    ensemble.plot_errors(X_val, y_val, 'VALIDATION')
+    router.plot_errors(X_train, y_train_clipped, 'TRAIN')
+    router.plot_errors(X_val, y_val, 'VALIDATION')
 
     # 9. Важность признаков
-    print("\nТОП-20 ВАЖНЫХ ПРИЗНАКОВ (усреднённая важность по ансамблю):")
-    print(ensemble.feature_importance(20).to_string(index=False))
+    print("\nТОП-10 ВАЖНЫХ ПРИЗНАКОВ (усреднённая важность по обеим моделям):")
+    print(router.feature_importance(10).to_string(index=False))
 
-    return ensemble, preprocessor, splitter, err_val
+    return router, preprocessor, splitter, err_val
 
 
 if __name__ == '__main__':
-    ensemble, preprocessor, splitter, err_val = main(
+    router, preprocessor, splitter, err_val = main(
         use_optuna=False,
         optuna_trials=30,
     )
