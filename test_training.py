@@ -135,10 +135,12 @@ class FeatureBuilder:
 # ============================================================
 class PreprocessorV2:
     def __init__(self, categorical_cols=None, drop_cols=None,
+                 keep_raw_cols=None,
                  high_card_threshold: int = 20, te_smoothing: float = 10.0,
                  n_te_folds: int = 5, random_state: int = 42):
         self.categorical_cols = list(categorical_cols or [])
         self.drop_cols = list(drop_cols or [])
+        self.keep_raw_cols = set(keep_raw_cols or [])
         self.high_card_threshold = high_card_threshold
         self.te_smoothing = te_smoothing
         self.n_te_folds = n_te_folds
@@ -164,10 +166,14 @@ class PreprocessorV2:
     def fit_transform(self, X_train: pd.DataFrame, y_train: pd.Series):
         X = X_train.drop(columns=self.drop_cols, errors='ignore').copy()
 
+        # авто-категории, но НЕ трогаем keep_raw_cols
         auto_cat = [c for c in X.columns
-                    if not pd.api.types.is_numeric_dtype(X[c])]
+                    if not pd.api.types.is_numeric_dtype(X[c])
+                    and c not in self.keep_raw_cols]
         self.categorical_cols = list(dict.fromkeys(self.categorical_cols + auto_cat))
-        self.numeric_cols = [c for c in X.columns if c not in self.categorical_cols]
+        self.numeric_cols = [c for c in X.columns
+                             if c not in self.categorical_cols
+                             and c not in self.keep_raw_cols]
 
         for col in self.numeric_cols:
             X[col] = pd.to_numeric(X[col], errors='coerce')
@@ -209,6 +215,11 @@ class PreprocessorV2:
             X[f'te_{col}'] = oof.values
             X = X.drop(columns=[col])
 
+        # keep_raw_cols приводим к строке, чтобы не было NaN-сюрпризов
+        for c in self.keep_raw_cols:
+            if c in X.columns:
+                X[c] = X[c].fillna('missing').astype(str)
+
         self.feature_order = list(X.columns)
         return X[self.feature_order]
 
@@ -243,6 +254,12 @@ class PreprocessorV2:
                 X = X.drop(columns=[col])
             else:
                 X[f'te_{col}'] = self.te_prior.get(col, 0.0)
+
+        for c in self.keep_raw_cols:
+            if c in X.columns:
+                X[c] = X[c].fillna('missing').astype(str)
+            else:
+                X[c] = 'missing'
 
         for c in self.feature_order:
             if c not in X.columns:
@@ -990,40 +1007,377 @@ def tune_with_optuna(X_tr, y_tr, X_va, y_va, n_trials=30,
 
 
 # ============================================================
+# CategoricalRouterEnsemble — маршрутизация по комбинации категорий
+# с иерархическим fallback и порогом минимального размера группы
+# ============================================================
+class CategoricalRouterEnsemble:
+    """
+    Обучает отдельный StackedEnsemble для каждой комбинации значений
+    ключевых категориальных признаков (по умолчанию rooms, repair, hm_code).
+
+    Иерархия маршрутизации (от частной к общей):
+      уровень 0: (rooms, repair, hm_code)   — полная комбинация
+      уровень 1: (rooms, repair)
+      уровень 2: (rooms,)
+      уровень 3: глобальная модель (все данные)
+
+    Важно: для модели уровня L ключевые колонки этого уровня
+    константны внутри группы и исключаются из X (не несут информации).
+    Колонки более высоких уровней (например, hm_code на уровне
+    (rooms, repair)) остаются в X и варьируются — они используются.
+    """
+
+    def __init__(self, params=DEFAULT_PARAMS, key_cols=('rooms', 'repair', 'hm_code'),
+                 n_folds: int = 5, log_target: bool = True,
+                 random_state: int = 42, meta_alpha: float = 1.0,
+                 min_group_size: int = 500, verbose: bool = True):
+        self.params = params
+        self.key_cols = tuple(key_cols)
+        self.n_folds = n_folds
+        self.log_target = log_target
+        self.random_state = random_state
+        self.meta_alpha = meta_alpha
+        self.min_group_size = min_group_size
+        self.verbose = verbose
+
+        self.levels = []              # список tuple-ключей от полной комбинации к (rooms,)
+        self.models = {}              # (level_idx, key_val) -> StackedEnsemble
+        self.global_model = None
+        self.key_cols_present = None
+
+    def _log(self, *a):
+        if self.verbose:
+            print(*a)
+
+    def _make_key(self, df: pd.DataFrame, cols):
+        parts = []
+        for c in cols:
+            s = df[c].fillna('missing').astype(str)
+            parts.append(s)
+        if len(parts) == 1:
+            return parts[0].values
+        key = parts[0]
+        for p in parts[1:]:
+            key = key + '|' + p
+        return key.values
+
+    def _fit_one(self, X, y, tag, drop_cols=None):
+        self._log(f"\n{'='*80}")
+        self._log(f"ОБУЧЕНИЕ МОДЕЛИ: {tag}  (n={len(X)})")
+        self._log(f"{'='*80}")
+        if drop_cols:
+            self._log(f"  исключаем константные ключевые колонки: {list(drop_cols)}")
+        ens = StackedEnsemble(
+            params=self.params,
+            n_folds=self.n_folds,
+            log_target=self.log_target,
+            random_state=self.random_state,
+            meta_alpha=self.meta_alpha,
+        )
+        ens.fit(X.drop(columns=list(drop_cols or []), errors='ignore'), y)
+        return ens
+
+    def fit(self, X, y):
+        X = X.reset_index(drop=True)
+        y = pd.Series(y).reset_index(drop=True)
+
+        missing = [c for c in self.key_cols if c not in X.columns]
+        if missing:
+            raise ValueError(f"Признаки {missing} отсутствуют в X — "
+                             "маршрутизация невозможна.")
+        self.key_cols_present = list(self.key_cols)
+
+        # уровни: от полной комбинации к (rooms,)
+        k = len(self.key_cols_present)
+        self.levels = [tuple(self.key_cols_present[:k - i]) for i in range(k)]
+
+        # глобальная модель — все ключевые колонки остаются (они варьируются)
+        self._log(f"\n[GLOBAL] n={len(X)}")
+        self.global_model = StackedEnsemble(
+            params=self.params, n_folds=self.n_folds,
+            log_target=self.log_target, random_state=self.random_state,
+            meta_alpha=self.meta_alpha,
+        )
+        self.global_model.fit(X, y)
+
+        # модели по уровням
+        self.models = {}
+        for level_idx, cols in enumerate(self.levels):
+            self._log(f"\n{'#'*80}")
+            self._log(f"УРОВЕНЬ {level_idx}: ключ {cols} "
+                      f"(min_group_size={self.min_group_size})")
+            self._log(f"{'#'*80}")
+
+            keys = self._make_key(X, cols)
+            for key_val in pd.unique(keys):
+                mask = keys == key_val
+                n = int(mask.sum())
+                if n < self.min_group_size:
+                    self._log(f"  [SKIP] {cols}={key_val}: n={n} "
+                              f"< {self.min_group_size} — fallback ниже")
+                    continue
+                self.models[(level_idx, key_val)] = self._fit_one(
+                    X.loc[mask].reset_index(drop=True),
+                    y.loc[mask].reset_index(drop=True),
+                    f"{cols}={key_val}",
+                    drop_cols=cols,      # <-- ключевые колонки этого уровня константны
+                )
+        return self
+
+    def _predict_level(self, X, cols, level_idx):
+        """
+        Возвращает (pred, resolved_mask).
+        Для моделей этого уровня ключевые колонки cols выкидываются из X
+        (как и при обучении).
+        """
+        keys = self._make_key(X, cols)
+        pred = np.full(len(X), np.nan, dtype=float)
+        resolved = np.zeros(len(X), dtype=bool)
+        for key_val in pd.unique(keys):
+            mask = keys == key_val
+            ens = self.models.get((level_idx, key_val))
+            if ens is None:
+                continue
+            X_sub = X.loc[mask].drop(columns=list(cols), errors='ignore') \
+                        .reset_index(drop=True)
+            pred[mask] = ens.predict(X_sub)
+            resolved[mask] = True
+        return pred, resolved
+
+    def predict(self, X):
+        X = X.reset_index(drop=True)
+        pred = np.full(len(X), np.nan, dtype=float)
+        todo = np.ones(len(X), dtype=bool)
+
+        for level_idx, cols in enumerate(self.levels):
+            if not todo.any():
+                break
+            idx = np.where(todo)[0]
+            X_sub = X.iloc[idx].reset_index(drop=True)
+            p_sub, resolved_sub = self._predict_level(X_sub, cols, level_idx)
+            ok_idx = idx[resolved_sub]
+            pred[ok_idx] = p_sub[resolved_sub]
+            todo[ok_idx] = False
+
+        if todo.any():
+            idx = np.where(todo)[0]
+            pred[idx] = self.global_model.predict(
+                X.iloc[idx].reset_index(drop=True)
+            )
+        return pred
+
+    def evaluate(self, X, y, name='set'):
+        y_arr = np.asarray(y, dtype=float)
+        pred = self.predict(X)
+        mae = mean_absolute_error(y_arr, pred)
+        rmse = np.sqrt(mean_squared_error(y_arr, pred))
+        r2 = r2_score(y_arr, pred)
+        mape = np.mean(np.abs((y_arr - pred) / np.abs(y_arr))) * 100
+        print(f"\n[{name}] MAE={mae:,.0f} | RMSE={rmse:,.0f} | "
+              f"R2={r2:.4f} | MAPE={mape:.2f}%")
+
+        # по ключевым признакам
+        for c in self.key_cols_present:
+            if c not in X.columns:
+                continue
+            print(f"  --- по '{c}' ---")
+            for v in pd.unique(X[c].values):
+                m = X[c].values == v
+                if m.sum() < 2:
+                    continue
+                p = pred[m]; yy = y_arr[m]
+                print(f"    {c}={v}: n={m.sum()} | "
+                      f"MAE={mean_absolute_error(yy, p):,.0f} | "
+                      f"RMSE={np.sqrt(mean_squared_error(yy, p)):,.0f} | "
+                      f"MAPE={np.mean(np.abs((yy - p) / np.abs(yy))) * 100:.2f}%")
+        return {'mae': mae, 'rmse': rmse, 'r2': r2, 'mape': mape}
+
+    def error_report(self, X, y, name='VALIDATION',
+                     segment_cols=None, top_n_bad=10):
+        pred = self.predict(X)
+        y_arr = np.asarray(y)
+        err = pred - y_arr
+        abs_err = np.abs(err)
+        rel_err = abs_err / np.abs(y_arr) * 100
+
+        print("\n" + "=" * 80)
+        print(f"ДЕТАЛЬНАЯ ОЦЕНКА ОШИБКИ — {name} "
+              f"(маршрутизация по {self.key_cols_present})")
+        print("=" * 80)
+
+        print("\n--- Распределение абсолютной ошибки (руб.) ---")
+        q = np.quantile(abs_err, [0.5, 0.75, 0.9, 0.95, 0.99])
+        print(f"Медиана:   {q[0]:,.0f}")
+        print(f"75%:       {q[1]:,.0f}")
+        print(f"90%:       {q[2]:,.0f}")
+        print(f"95%:       {q[3]:,.0f}")
+        print(f"99%:       {q[4]:,.0f}")
+        print(f"Максимум:  {abs_err.max():,.0f}")
+
+        print("\n--- Распределение относительной ошибки (%) ---")
+        qr = np.quantile(rel_err, [0.5, 0.75, 0.9, 0.95, 0.99])
+        print(f"Медиана:   {qr[0]:.2f}%")
+        print(f"75%:       {qr[1]:.2f}%")
+        print(f"90%:       {qr[2]:.2f}%")
+        print(f"95%:       {qr[3]:.2f}%")
+        print(f"99%:       {qr[4]:.2f}%")
+
+        # разбивка по ключевым признакам
+        for c in self.key_cols_present:
+            if c not in X.columns:
+                continue
+            print(f"\n--- Ошибки по '{c}' ---")
+            tmp = pd.DataFrame({c: X[c].values, 'abs_err': abs_err,
+                                'rel_err': rel_err})
+            t = tmp.groupby(c, dropna=False).agg(
+                count=('abs_err', 'size'),
+                mae=('abs_err', 'mean'),
+                mape=('rel_err', 'mean')
+            ).sort_values('mae', ascending=False).round(0)
+            print(t.to_string())
+
+        # по полной комбинации ключей
+        if len(self.key_cols_present) > 1:
+            print(f"\n--- Ошибки по полной комбинации {self.key_cols_present} ---")
+            combo = self._make_key(X, self.key_cols_present)
+            tmp = pd.DataFrame({'combo': combo, 'abs_err': abs_err,
+                                'rel_err': rel_err})
+            t = tmp.groupby('combo').agg(
+                count=('abs_err', 'size'),
+                mae=('abs_err', 'mean'),
+                mape=('rel_err', 'mean')
+            ).sort_values('mae', ascending=False).round(0)
+            print(t.to_string())
+
+        if segment_cols:
+            for col in segment_cols:
+                if col in X.columns and col not in self.key_cols_present:
+                    print(f"\n--- Ошибки по признаку '{col}' ---")
+                    tmp = pd.DataFrame({col: X[col].values, 'abs_err': abs_err,
+                                        'rel_err': rel_err})
+                    t = tmp.groupby(col).agg(
+                        count=('abs_err', 'size'),
+                        mae=('abs_err', 'mean'),
+                        mape=('rel_err', 'mean')
+                    ).sort_values('mae', ascending=False).head(10).round(0)
+                    print(t.to_string())
+
+        print(f"\n--- Топ-{top_n_bad} худших предсказаний ---")
+        bad = pd.DataFrame({
+            'y_true': y_arr, 'y_pred': pred.round(0),
+            'abs_err': abs_err.round(0), 'rel_err': rel_err.round(2),
+            **{c: X[c].values for c in self.key_cols_present if c in X.columns}
+        }).sort_values('abs_err', ascending=False).head(top_n_bad)
+        print(bad.to_string(index=False))
+
+        print("\n--- Смещение модели ---")
+        print(f"Средняя ошибка (pred - true): {err.mean():,.0f} руб.")
+        print(f"Медиана ошибки:               {np.median(err):,.0f} руб.")
+        print(f"Доля заниженных предсказаний: {(err < 0).mean()*100:.1f}%")
+        print(f"Доля завышенных предсказаний: {(err > 0).mean()*100:.1f}%")
+
+        return pd.DataFrame({
+            'y_true': y_arr, 'y_pred': pred,
+            'abs_err': abs_err, 'rel_err': rel_err, 'bias': err
+        })
+
+    def plot_errors(self, X, y, name='VALIDATION'):
+        # то же, что в RoomsRouterEnsemble — просто вызываем глобальный
+        pred = self.predict(X)
+        y_arr = np.asarray(y)
+        err = pred - y_arr
+        abs_err = np.abs(err)
+        rel_err = abs_err / np.abs(y_arr) * 100
+
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+        axes[0, 0].hist(rel_err, bins=50, color='steelblue', edgecolor='black')
+        axes[0, 0].axvline(np.median(rel_err), color='red', ls='--',
+                           label=f'медиана={np.median(rel_err):.1f}%')
+        axes[0, 0].axvline(10, color='orange', ls=':', label='10%')
+        axes[0, 0].set_xlabel('Относительная ошибка, %')
+        axes[0, 0].set_ylabel('Частота')
+        axes[0, 0].set_title(f'{name}: распределение относительной ошибки')
+        axes[0, 0].legend()
+
+        axes[0, 1].scatter(y_arr, abs_err, alpha=0.3, s=15)
+        axes[0, 1].set_xlabel('Реальная цена')
+        axes[0, 1].set_ylabel('Абсолютная ошибка')
+        axes[0, 1].set_title(f'{name}: ошибка vs цена')
+
+        axes[1, 0].scatter(pred, err, alpha=0.3, s=15)
+        axes[1, 0].axhline(0, color='red', ls='--')
+        axes[1, 0].set_xlabel('Предсказание')
+        axes[1, 0].set_ylabel('Ошибка (pred - true)')
+        axes[1, 0].set_title(f'{name}: смещение')
+
+        axes[1, 1].scatter(y_arr, pred, alpha=0.3, s=15)
+        lims = [min(y_arr.min(), pred.min()), max(y_arr.max(), pred.max())]
+        axes[1, 1].plot(lims, lims, 'r--', label='идеал')
+        axes[1, 1].set_xlabel('Реальная цена')
+        axes[1, 1].set_ylabel('Предсказание')
+        axes[1, 1].set_title(f'{name}: предсказание vs реальность')
+        axes[1, 1].legend()
+        plt.tight_layout()
+        plt.savefig(f'errors_{name.lower()}.png', dpi=120)
+        plt.show()
+
+    def feature_importance(self, top_n=20):
+        imps = []
+        for ens in self.models.values():
+            df_fi = ens.feature_importance(top_n=1000)
+            if not df_fi.empty:
+                imps.append(df_fi.set_index('feature')['importance'])
+        if not imps:
+            return pd.DataFrame(columns=['feature', 'importance'])
+        agg = pd.concat(imps, axis=1).fillna(0).mean(axis=1)
+        return (agg.sort_values(ascending=False).head(top_n)
+                   .reset_index().rename(columns={0: 'importance'}))
+
+    def print_weights(self):
+        for (lvl, key), ens in self.models.items():
+            print(f"\n--- Уровень {lvl} ({self.levels[lvl]}), key={key} ---")
+            ens.print_weights()
+
+
+
+
+
+
+
+# ============================================================
 # main
 # ============================================================
 def main(use_optuna: bool = False, optuna_trials: int = 30):
-    df = pd.read_csv('train.csv')
+    df = pd.read_csv('train_new.csv')
     print(f"Исходный датасет: {df.shape}")
 
-    # 0. Feature engineering до разделения
     fb = FeatureBuilder()
     df = fb.transform(df)
     print(f"После feature engineering: {df.shape}")
 
-    # 0.1 Оставляем только 1- и 2-комнатные квартиры
+    # label-encoding hm для маршрутизации (числовая колонка)
+    hm_categories = sorted(df['hm'].fillna('missing').astype(str).unique())
+    hm_map = {v: i for i, v in enumerate(hm_categories)}
+    df['hm_code'] = df['hm'].fillna('missing').astype(str).map(hm_map).astype(int)
+    print(f"hm_code: {len(hm_categories)} категорий")
+
     rooms_values = (1, 2)
     before = len(df)
     df = df[df['rooms'].isin(rooms_values)].reset_index(drop=True)
-    print(f"Фильтр по rooms in {rooms_values}: {before} -> {len(df)} строк "
-          f"({len(df)/before*100:.1f}%)")
+    print(f"Фильтр по rooms in {rooms_values}: {before} -> {len(df)} строк")
 
-    # 1. Разделение со стратификацией по бинну цены
     splitter = DatasetSplitter(df, target='price', val_size=0.2,
                                random_state=42, stratify_col=None,
                                n_strat_bins=10)
     splitter.split()
     splitter.info()
-
     X_train_raw, y_train, X_val_raw, y_val = splitter.get_X_y()
 
-    # 2. Клиппинг таргета на train
     lo, hi = y_train.quantile([0.005, 0.995])
     y_train_clipped = y_train.clip(lo, hi)
     print(f"\nКлиппинг таргета train: [{lo:,.0f}; {hi:,.0f}] "
           f"(обрезано {(y_train != y_train_clipped).sum()} значений)")
 
-    # 3. Препроцессинг (общий для обеих групп комнат)
     drop_cols = ['id']
     categorical_cols = ['hm']
     preprocessor = PreprocessorV2(
@@ -1037,11 +1391,11 @@ def main(use_optuna: bool = False, optuna_trials: int = 30):
     X_train = preprocessor.fit_transform(X_train_raw, y_train_clipped)
     X_val = preprocessor.transform(X_val_raw)
     print(f"После препроцессинга: train={X_train.shape}, val={X_val.shape}")
-    print(f"  low-card: {preprocessor.low_card_cols}")
-    print(f"  high-card: {preprocessor.high_card_cols}")
-    print(f"  NaN-флаги: {preprocessor.null_flags}")
+    print(f"  колонки: {list(X_train.columns)}")
 
-    # 4. Гиперпараметры
+    for c in ('rooms', 'repair', 'hm_code'):
+        assert c in X_train.columns, f"{c} отсутствует в X"
+
     if use_optuna:
         params = tune_with_optuna(
             X_train, y_train_clipped, X_val, y_val,
@@ -1050,42 +1404,38 @@ def main(use_optuna: bool = False, optuna_trials: int = 30):
     else:
         params = DEFAULT_PARAMS
 
-    # 5. Обучение маршрутизирующего ансамбля (1-комн. и 2-комн. отдельно)
-    router = RoomsRouterEnsemble(
+    router = CategoricalRouterEnsemble(
         params=params,
-        rooms_values=rooms_values,
+        key_cols=('rooms', 'repair', 'hm_code'),
         n_folds=5,
         log_target=True,
         random_state=42,
         meta_alpha=1.0,
+        min_group_size=500,
+        verbose=True,
     )
     router.fit(X_train, y_train_clipped)
     router.print_weights()
 
-    # 6. Метрики (общие + по группам комнат)
     router.evaluate(X_train, y_train_clipped, 'TRAIN')
     router.evaluate(X_val, y_val, 'VALIDATION')
 
-    # 7. Детальный отчёт
     err_val = router.error_report(
         X_val, y_val, name='VALIDATION',
-        segment_cols=['rooms', 'repair', 'hm']
+        segment_cols=['repair', 'hm_code']
     )
     router.error_report(
         X_train, y_train_clipped, name='TRAIN',
-        segment_cols=['rooms', 'repair', 'hm']
+        segment_cols=['repair', 'hm_code']
     )
 
-    # 8. Графики
     router.plot_errors(X_train, y_train_clipped, 'TRAIN')
     router.plot_errors(X_val, y_val, 'VALIDATION')
 
-    # 9. Важность признаков
-    print("\nТОП-10 ВАЖНЫХ ПРИЗНАКОВ (усреднённая важность по обеим моделям):")
+    print("\nТОП-10 ВАЖНЫХ ПРИЗНАКОВ:")
     print(router.feature_importance(10).to_string(index=False))
 
     return router, preprocessor, splitter, err_val
-
 
 if __name__ == '__main__':
     router, preprocessor, splitter, err_val = main(
